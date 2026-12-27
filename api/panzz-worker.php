@@ -345,6 +345,175 @@ function syncPanzzAvailability(array $cfg): array {
     return ['mapped' => count($seen), 'catalog_variants' => count($seen)];
 }
 
+
+/**
+ * Import PANZZ catalog metadata and genuinely new variants every 15 minutes.
+ * Existing store prices, supplier costs, activation and stock are never overwritten here.
+ * New store products are created hidden/inactive with empty selling prices.
+ */
+function syncPanzzCatalogAutomatically(array $cfg): array {
+    $response = panzz($cfg, 'products');
+    if ($response['status'] < 200 || $response['status'] >= 300 || (($response['data']['success'] ?? true) === false)) {
+        throw new RuntimeException('Gagal mengambil katalog PANZZ (HTTP ' . $response['status'] . ').');
+    }
+    $envelope = $response['data'];
+    $items = is_array($envelope['data'] ?? null) ? $envelope['data'] :
+        (is_array($envelope['products'] ?? null) ? $envelope['products'] :
+        (is_array($envelope['data']['products'] ?? null) ? $envelope['data']['products'] : []));
+    if (!$items) throw new RuntimeException('Katalog PANZZ kosong/tidak dikenali; katalog toko dipertahankan.');
+
+    $rows = [];
+    foreach ($items as $p) {
+        if (!is_array($p)) continue;
+        $productId = trim((string)($p['id'] ?? $p['product_id'] ?? $p['productId'] ?? ''));
+        $productName = trim((string)($p['name'] ?? $p['product'] ?? $p['title'] ?? ''));
+        if ($productId === '' || $productName === '') continue;
+        $variants = (isset($p['variants']) && is_array($p['variants']) && count($p['variants']))
+            ? $p['variants']
+            : [[
+                'id' => $p['variant_id'] ?? $p['variantId'] ?? $productId,
+                'name' => $p['variant'] ?? $p['duration'] ?? $p['name'] ?? 'Default',
+                'price' => $p['price'] ?? null,
+                'stock' => $p['stock'] ?? null,
+                'maintenance' => $p['maintenance'] ?? false,
+                'status' => $p['status'] ?? 'available'
+            ]];
+        foreach ($variants as $v) {
+            if (!is_array($v)) continue;
+            $variantId = trim((string)($v['id'] ?? $v['variant_id'] ?? $v['variantId'] ?? $productId));
+            $variantName = trim((string)($v['name'] ?? $v['variant'] ?? $v['duration'] ?? $v['title'] ?? $variantId));
+            if ($variantId === '' || $variantName === '') continue;
+            $rawPrice = $v['price'] ?? $p['price'] ?? null;
+            $price = null;
+            if ($rawPrice !== null && $rawPrice !== '') {
+                $numeric = preg_replace('/[^0-9.-]/', '', (string)$rawPrice);
+                if ($numeric !== '' && is_numeric($numeric) && (float)$numeric >= 0) $price = (int)round((float)$numeric);
+            }
+            $durationValue = null; $durationUnit = null; $durationLabel = null;
+            if (preg_match('/(\d+)\s*(jam|hari|hour|hours|day|days|bulan|month|months|tahun|year|years)\b/i', $variantName, $m)) {
+                $durationValue = (int)$m[1];
+                $durationLabel = $m[0];
+                $unit = strtolower($m[2]);
+                $durationUnit = in_array($unit, ['jam','hour','hours'], true) ? 'jam' :
+                    (in_array($unit, ['hari','day','days'], true) ? 'hari' :
+                    (in_array($unit, ['bulan','month','months'], true) ? 'bulan' : 'tahun'));
+            }
+            $maintenance = ($v['maintenance'] ?? false) === true || ($p['maintenance'] ?? false) === true
+                || strtolower((string)($v['maintenance'] ?? $p['maintenance'] ?? '')) === 'true';
+            $rows[] = [
+                'product' => $productName, 'variant' => $variantName,
+                'product_id' => $productId, 'variant_id' => $variantId,
+                'price' => $price, 'stock' => $v['stock'] ?? $p['stock'] ?? null,
+                'status' => $maintenance ? 'maintenance' : (string)($v['status'] ?? $p['status'] ?? 'available'),
+                'duration_value' => $durationValue, 'duration_unit' => $durationUnit, 'duration_label' => $durationLabel,
+                'raw_product' => $p, 'raw_variant' => $v
+            ];
+        }
+    }
+    if (!$rows) throw new RuntimeException('Tidak ada varian PANZZ valid; katalog toko tidak diubah.');
+
+    $now = date('c');
+    $catalogRows = [];
+    foreach ($rows as $row) {
+        $catalogRows[] = [
+            'supplier_code' => 'PANZZ',
+            'supplier_product_id' => $row['product_id'],
+            'supplier_variant_id' => $row['variant_id'],
+            'supplier_product_name' => $row['product'],
+            'supplier_variant_name' => $row['variant'],
+            'duration_value' => $row['duration_value'],
+            'duration_unit' => $row['duration_unit'],
+            'duration_label' => $row['duration_label'],
+            'raw_product' => $row['raw_product'],
+            'raw_variant' => $row['raw_variant'],
+            'synced_at' => $now,
+            'updated_at' => $now
+        ];
+    }
+    $catalogSave = supa($cfg, 'store_supplier_catalog_variants?on_conflict=supplier_code,supplier_product_id,supplier_variant_id',
+        'POST', $catalogRows, 'resolution=merge-duplicates,return=minimal');
+    if ($catalogSave['status'] < 200 || $catalogSave['status'] >= 300) {
+        throw new RuntimeException('Gagal menyimpan metadata katalog PANZZ: ' . ($catalogSave['data']['message'] ?? 'HTTP ' . $catalogSave['status']));
+    }
+
+    $supplierRows = supaRows(supa($cfg,
+        'store_product_supplier_data?select=store_product_id,supplier_code,supplier_product_id,supplier_variant_id,supplier_price&limit=5000'
+    ), 'Baca pemetaan supplier untuk katalog otomatis');
+    $storeRows = supaRows(supa($cfg,
+        'store_products?select=id,product,variant,public_price,reseller_price,in_stock,is_active,sort_order,is_recommended&limit=5000'
+    ), 'Baca produk toko untuk katalog otomatis');
+
+    $mappingByVariant = [];
+    $mappedStoreIds = [];
+    foreach ($supplierRows as $sr) {
+        $key = (string)($sr['supplier_product_id'] ?? '') . '::' . (string)($sr['supplier_variant_id'] ?? '');
+        if (($sr['supplier_code'] ?? '') === 'PANZZ') $mappingByVariant[$key] = $sr;
+        $mappedStoreIds[(string)$sr['store_product_id']] = true;
+    }
+    $productById = [];
+    $productByName = [];
+    foreach ($storeRows as $pr) {
+        $productById[(string)$pr['id']] = $pr;
+        $productByName[(string)$pr['product'] . "\0" . (string)$pr['variant']] = $pr;
+    }
+
+    $created = 0; $mapped = 0; $alreadyMapped = 0; $skipped = 0;
+    foreach ($rows as $row) {
+        $key = $row['product_id'] . '::' . $row['variant_id'];
+        if (isset($mappingByVariant[$key])) { $alreadyMapped++; continue; }
+
+        $nameKey = $row['product'] . "\0" . $row['variant'];
+        $product = $productByName[$nameKey] ?? null;
+        if (!$product) {
+            $insert = supa($cfg, 'store_products', 'POST', [[
+                'product' => $row['product'],
+                'variant' => $row['variant'],
+                'public_price' => null,
+                'reseller_price' => null,
+                'in_stock' => false,
+                'is_active' => false,
+                'sort_order' => 0
+            ]], 'return=representation');
+            $inserted = supaRows($insert, 'Buat produk baru tersembunyi');
+            if (count($inserted) !== 1 || empty($inserted[0]['id'])) {
+                throw new RuntimeException('Produk baru PANZZ tidak berhasil dibuat atau ID tidak diterima.');
+            }
+            $product = $inserted[0];
+            $productById[(string)$product['id']] = $product;
+            $productByName[$nameKey] = $product;
+            $created++;
+        }
+
+        $storeId = (string)$product['id'];
+        if (isset($mappedStoreIds[$storeId])) {
+            // Never replace another supplier mapping attached to this store product.
+            $skipped++;
+            continue;
+        }
+        $mappingPayload = [[
+            'store_product_id' => $storeId,
+            'supplier_code' => 'PANZZ',
+            'supplier_product_id' => $row['product_id'],
+            'supplier_variant_id' => $row['variant_id'],
+            'supplier_price' => $row['price'],
+            'supplier_stock' => $row['stock'] === null ? null : (string)$row['stock'],
+            'supplier_status' => strtolower(trim($row['status'])),
+            'synced_at' => $now,
+            'updated_at' => $now
+        ]];
+        $savedMapping = supa($cfg, 'store_product_supplier_data?on_conflict=store_product_id',
+            'POST', $mappingPayload, 'resolution=error,return=minimal');
+        if ($savedMapping['status'] < 200 || $savedMapping['status'] >= 300) {
+            throw new RuntimeException('Gagal membuat pemetaan varian PANZZ baru: ' . ($savedMapping['data']['message'] ?? 'HTTP ' . $savedMapping['status']));
+        }
+        $mappedStoreIds[$storeId] = true;
+        $mappingByVariant[$key] = $mappingPayload[0];
+        $mapped++;
+    }
+
+    return ['total' => count($rows), 'created' => $created, 'mapped' => $mapped, 'existing' => $alreadyMapped, 'skipped' => $skipped];
+}
+
 try {
     $configPath = '/home/rymmbvlc/panzz-config.php';
     if (!is_file($configPath) || !is_readable($configPath)) throw new RuntimeException('Config PANZZ tidak ditemukan.');
@@ -362,6 +531,21 @@ try {
 
     try {
         $availability = syncPanzzAvailability($cfg);
+    // Catalog discovery is throttled to one successful run every 15 minutes.
+    $catalogMarker = '/home/rymmbvlc/panzz-catalog-sync.last';
+    $lastCatalogSync = is_file($catalogMarker) ? (int)@filemtime($catalogMarker) : 0;
+    if ($lastCatalogSync === 0 || (time() - $lastCatalogSync) >= 900) {
+        try {
+            $catalog = syncPanzzCatalogAutomatically($cfg);
+            if (@file_put_contents($catalogMarker, (string)time(), LOCK_EX) === false) {
+                logLine('Katalog PANZZ tersinkron, tetapi penanda jadwal gagal disimpan; sinkronisasi dapat terulang pada eksekusi berikutnya.');
+            }
+            logLine('Katalog PANZZ otomatis: ' . $catalog['total'] . ' varian; ' . $catalog['created'] . ' produk baru tersembunyi; ' . $catalog['mapped'] . ' pemetaan baru; ' . $catalog['existing'] . ' sudah ada; ' . $catalog['skipped'] . ' dilewati aman. Harga jual lama tidak diubah.');
+        } catch (Throwable $catalogError) {
+            logLine('Sinkronisasi katalog PANZZ gagal; data yang sudah ada dipertahankan: ' . $catalogError->getMessage());
+        }
+    }
+
         logLine('Status PANZZ disinkronkan: ' . $availability['mapped'] . ' varian terpetakan diperiksa. Harga dan status aktif admin tidak diubah.');
     } catch (Throwable $availabilityError) {
         logLine('Sinkronisasi status PANZZ gagal; data toko dipertahankan: ' . $availabilityError->getMessage());
