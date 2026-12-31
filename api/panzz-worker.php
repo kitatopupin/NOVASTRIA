@@ -141,11 +141,35 @@ function processOrder(array $cfg, array $order): string {
 
     $savedRows = supaRows(supa($cfg,
         'store_supplier_orders?store_order_id=eq.' . rawurlencode((string)$order['id']) .
-        '&select=supplier_order_id,supplier_status,attempt_count&limit=1'
+        '&select=supplier_order_id,supplier_status,attempt_count,delivered_key&limit=1'
     ), 'Baca status pesanan supplier');
     $saved = $savedRows[0] ?? [];
     $savedStatus = strtolower(trim((string)($saved['supplier_status'] ?? '')));
     $supplierId = trim((string)($saved['supplier_order_id'] ?? ''));
+
+    // Recovery path: if PANZZ already returned enough keys but the store-order PATCH
+    // failed, retry delivery from the persisted key. Never submit a second supplier order.
+    $storedDelivery = trim((string)($saved['delivered_key'] ?? ''));
+    if ($storedDelivery !== '') {
+        $patch = supa($cfg,
+            'store_orders?id=eq.' . rawurlencode((string)$order['id']) .
+            '&status=eq.processing&delivery_code=is.null',
+            'PATCH',
+            [
+                'delivery_code' => $storedDelivery,
+                'status' => 'completed',
+                'admin_note' => 'Key dikirim otomatis dari PANZZ melalui Cron Jobs (pemulihan pengiriman).',
+                'updated_at' => date('c'),
+                'activity_at' => date('c')
+            ],
+            'return=representation'
+        );
+        if ($patch['status'] < 200 || $patch['status'] >= 300) {
+            throw new RuntimeException('Key tersimpan dari PANZZ, tetapi pemulihan pengiriman ke toko gagal. Periksa Admin; jangan buat pesanan supplier baru.');
+        }
+        return 'selesai: pengiriman dipulihkan dari key tersimpan';
+    }
+
     if (in_array($savedStatus, ['completed', 'failed', 'partial', 'needs_review', 'cancelled', 'out_of_stock', 'maintenance'], true)) return 'dilewati: status supplier ' . $savedStatus;
 
     $qty = max(1, (int)($order['quantity'] ?? 1));
