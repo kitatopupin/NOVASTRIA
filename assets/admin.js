@@ -69,14 +69,14 @@ $("saleForm").addEventListener("submit",createSale);
     $("adminPanel").hidden=false;notice("Hak admin terverifikasi. Memuat modul operasional...","success");
     await loadAll();
     setInterval(async()=>{try{storeOrders=await rpc("admin_list_store_orders")||[];renderStoreOrders();}catch(refreshError){console.warn("Pembaruan pesanan otomatis gagal:",refreshError.message||refreshError);}},30000);
+    setInterval(()=>{if(!$("tab-supplier")?.hidden)void refreshPanzzCatalogView();},60000);
   }catch(e){notice("Gagal memeriksa hak admin / memuat sistem: "+e.message+". Pastikan setup-admin.sql dan admin-controller-v2.sql sudah dijalankan.","error");}
 }
 function showTab(name){
   document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===name));
   document.querySelectorAll(".admin-section").forEach(s=>s.hidden=s.id!=="tab-"+name);
-  // Saat tab Manajemen Supplier dibuka, sinkronkan katalog melalui endpoint /products.
-  // Tidak menjalankan tes saldo/koneksi /balance karena bukan prasyarat katalog.
-  if(name==="supplier")void runPanzz("products");
+  // Worker server sudah menyinkronkan PANZZ otomatis. Panel hanya membaca hasil terbaru.
+  if(name==="supplier"){void refreshPanzzCatalogView();void runPanzz("balance");}
 }
 async function loadAll(){
   notice("Memperbarui data admin...");
@@ -870,6 +870,32 @@ async function syncPanzzCatalog(items){
   await loadAll();
   return {total:rows.length,inserted,updated};
 }
+async function refreshPanzzCatalogView(){
+  const noticeBox=$("panzzSyncNotice"),body=$("panzzProductsBody");
+  if(!noticeBox||!body||!db)return;
+  noticeBox.className="admin-alert";noticeBox.textContent="Membaca hasil sinkronisasi worker dari Supabase...";
+  try{
+    const [{data:catalog,error:catalogError},{data:mappings,error:mappingError},{data:storeRows,error:storeError}]=await Promise.all([
+      db.from("store_supplier_catalog_variants").select("supplier_product_id,supplier_variant_id,supplier_product_name,supplier_variant_name,raw_variant,synced_at").eq("supplier_code","PANZZ").order("supplier_product_name").order("duration_value"),
+      db.from("store_product_supplier_data").select("store_product_id,supplier_product_id,supplier_variant_id,supplier_price,supplier_stock,supplier_status,synced_at").eq("supplier_code","PANZZ"),
+      db.from("store_products").select("id,in_stock,is_active")
+    ]);
+    if(catalogError)throw catalogError;if(mappingError)throw mappingError;if(storeError)throw storeError;
+    const mapByKey=new Map((mappings||[]).map(m=>[String(m.supplier_product_id)+"::"+String(m.supplier_variant_id),m]));
+    const storeById=new Map((storeRows||[]).map(p=>[p.id,p]));
+    const rows=catalog||[];
+    body.innerHTML=rows.length?rows.map(c=>{
+      const key=String(c.supplier_product_id)+"::"+String(c.supplier_variant_id),m=mapByKey.get(key),p=m?storeById.get(m.store_product_id):null;
+      const raw=c.raw_variant||{},stock=m?.supplier_stock??raw.stock??"-",status=m?.supplier_status??raw.status??(raw.maintenance?"maintenance":"belum dipetakan");
+      const storeState=!m?"Belum dipetakan":(p?.in_stock?"Stok tersedia":"Tidak tersedia")+(p?.is_active?" · Aktif":" · Nonaktif");
+      return "<tr><td><strong>"+esc(c.supplier_product_name||"-")+"</strong><small>ID: "+esc(c.supplier_product_id)+"</small></td><td>"+esc(c.supplier_variant_name||"-")+"<small>Variant ID: "+esc(c.supplier_variant_id)+"</small></td><td>"+(m?.supplier_price!==null&&m?.supplier_price!==undefined?money(m.supplier_price):"-")+"</td><td>"+esc(stock)+"</td><td>"+esc(status)+"</td><td>"+esc(storeState)+"</td></tr>";
+    }).join(""):'<tr><td colspan="6" class="admin-empty">Belum ada katalog PANZZ tersimpan.</td></tr>';
+    const latest=[...rows.map(x=>x.synced_at),...(mappings||[]).map(x=>x.synced_at)].filter(Boolean).sort().at(-1);
+    const mapped=(mappings||[]).length,unmapped=Math.max(0,rows.length-mapped);
+    noticeBox.className="admin-alert "+(unmapped?"":"success");
+    noticeBox.textContent="Sinkronisasi otomatis aktif · "+rows.length+" varian katalog · "+mapped+" pemetaan DUKUN · "+unmapped+" belum terpetakan · Data terakhir: "+(latest?new Date(latest).toLocaleString("id-ID"):"belum tersedia")+". Panel diperbarui "+new Date().toLocaleTimeString("id-ID")+".";
+  }catch(e){noticeBox.className="admin-alert error";noticeBox.textContent="Gagal membaca hasil sinkronisasi: "+(e.message||"Kesalahan tidak diketahui");}
+}
 async function runPanzz(action){
   if(action==="products"&&panzzProductsSyncing)return;
   if(action==="products")panzzProductsSyncing=true;
@@ -892,8 +918,14 @@ async function runPanzz(action){
     if(!response.ok||!result.ok)throw new Error(result.message||"Permintaan PANZZ gagal.");
     if(action==="health"||action==="balance"){
       const d=result.data||{},balance=d.balance??d.data?.balance,tier=d.tier??d.data?.tier??"-",account=d.name??d.data?.name??"Akun PANZZ";
-      noticeBox.className="admin-alert success";
-      noticeBox.textContent="Koneksi PANZZ berhasil. "+account+" • Tier "+tier+" • Saldo "+(balance!==undefined?money(balance):"respons diterima");
+      if(action==="balance"){
+        const balanceBox=$("panzzBalanceNotice")||noticeBox;
+        balanceBox.className="admin-alert success";
+        balanceBox.textContent="Saldo PANZZ: "+(balance!==undefined&&balance!==null?money(Number(balance)):"Respons diterima, tetapi field saldo tidak tersedia")+(balance!==undefined&&balance!==null?" · ":"")+"Tier "+tier+" · Diperiksa "+new Date().toLocaleString("id-ID");
+      }else{
+        noticeBox.className="admin-alert success";
+        noticeBox.textContent="Koneksi PANZZ berhasil. "+account+" · Tier "+tier;
+      }
     }else{
       const d=result.data||{},items=Array.isArray(d)?d:(Array.isArray(d.products)?d.products:(Array.isArray(d.data)?d.data:[]));
       if(!items.length){body.innerHTML='<tr><td colspan="5" class="admin-empty">Koneksi berhasil, tetapi daftar produk tidak ditemukan pada format respons. Periksa struktur respons API.</td></tr>';noticeBox.className="admin-alert error";noticeBox.textContent="Tidak ada data katalog yang dikenali. Tidak ada perubahan database.";return;}
