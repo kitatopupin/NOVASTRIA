@@ -256,6 +256,6 @@
   </div>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="assets/admin.js?v=split-auth-session-v1"></script>
+<script src="assets/admin.js?v=panzz-auto-sync-ui-v2"></script>
 <script src="assets/admin-notifications.js?v=split-auth-session-v1"></script>
 <script>(()=>{const panel=document.getElementById("adminPanel"),toggle=document.getElementById("sidebarToggle");if(!panel||!toggle)return;let collapsed=false;try{collapsed=localStorage.getItem("dukunAdminSidebarHidden")==="1"}catch(e){}const apply=()=>{panel.classList.toggle("sidebar-collapsed",collapsed);toggle.textContent=collapsed?"☰ Tampilkan menu":"☰ Sembunyikan menu";toggle.setAttribute("aria-expanded",String(!collapsed))};toggle.addEventListener("click",()=>{collapsed=!collapsed;apply();try{localStorage.setItem("dukunAdminSidebarHidden",collapsed?"1":"0")}catch(e){}});apply()})();</script></body></html>
