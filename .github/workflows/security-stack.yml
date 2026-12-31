@@ -65,7 +65,7 @@ jobs:
       - name: Rust repository guard
         run: cargo run --manifest-path security/rust/Cargo.toml -- .
 
-      - name: Go website header monitor
+      - name: Advisory live HTTP security-header audit
         env:
           TARGET_URL: https://dukuncheat.biz.id/
         run: go run security/monitor.go
