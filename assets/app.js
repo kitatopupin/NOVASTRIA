@@ -89,7 +89,8 @@ async function init(){
         console.warn("Konten detail produk belum dapat dimuat:",detailResult.error.message);
       }
     }
-    $("productCount").textContent=catalog.length;
+    const productCountEl=$("productCount");
+    if(productCountEl)productCountEl.textContent=catalog.length;
     populateCategories();renderProducts();renderProductShowcase();renderRecommendedProducts();
   }catch(error){
     console.error("Katalog produk gagal dimuat:",error);
@@ -199,13 +200,16 @@ async function loadStoreActivity(){
     storeActivityIndex=0;
     storeActivityLoaded=true;
     const count=Number(payload.total_sold||0);
-    $("todaySoldCount").textContent=count.toLocaleString("id-ID");
+    const todaySoldCountEl=$("todaySoldCount");
+    if(todaySoldCountEl)todaySoldCountEl.textContent=count.toLocaleString("id-ID");
     renderStoreActivity();
   }catch(error){
     console.warn("Aktivitas toko belum dapat dimuat:",error.message||error);
     if(!storeActivityLoaded){
-      $("todaySoldCount").textContent="—";
-      $("storeActivityToast").hidden=true;
+      const todaySoldCountEl=$("todaySoldCount");
+      if(todaySoldCountEl)todaySoldCountEl.textContent="—";
+      const activityToast=$("storeActivityToast");
+      if(activityToast)activityToast.hidden=true;
     }
   }finally{
     storeActivityLoading=false;
@@ -221,15 +225,17 @@ function renderStoreActivity(){
   toast.hidden=false;
   const item=storeActivityItems[storeActivityIndex%storeActivityItems.length];
   const qty=Number(item.quantity||1);
-  $("storeActivityTitle").textContent="Pesanan baru diproses";
-  $("storeActivityDetail").textContent=String(item.product||"Produk digital")+(item.variant?" · "+item.variant:"")+(qty>1?" · "+qty+" item":"");
+  const titleEl=$("storeActivityTitle"),detailEl=$("storeActivityDetail");
+  if(titleEl)titleEl.textContent="Pesanan baru diproses";
+  if(detailEl)detailEl.textContent=String(item.product||"Produk digital")+(item.variant?" · "+item.variant:"")+(qty>1?" · "+qty+" item":"");
   const created=Date.parse(item.activity_at||"");
   let relative="Hari ini";
   if(Number.isFinite(created)){
     const minutes=Math.max(0,Math.floor((Date.now()-created)/60000));
     relative=minutes<1?"Baru saja":minutes<60?minutes+" menit yang lalu":Math.floor(minutes/60)<24?Math.floor(minutes/60)+" jam yang lalu":"Hari ini";
   }
-  $("storeActivityTime").textContent="Pesanan terverifikasi · "+relative;
+  const timeEl=$("storeActivityTime");
+  if(timeEl)timeEl.textContent="Pesanan terverifikasi · "+relative;
   storeActivityIndex=(storeActivityIndex+1)%storeActivityItems.length;
 }
 
