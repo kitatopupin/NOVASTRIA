@@ -92,6 +92,7 @@ async function init(){
     const productCountEl=$("productCount");
     if(productCountEl)productCountEl.textContent=catalog.length;
     populateCategories();renderProducts();renderProductShowcase();renderRecommendedProducts();
+    startPublicCatalogSync();
   }catch(error){
     console.error("Katalog produk gagal dimuat:",error);
     // Jangan biarkan kegagalan katalog mengosongkan tombol kategori game.
@@ -167,6 +168,54 @@ async function init(){
     updateMemberUI();
     setAuthMessage("Katalog tetap tersedia, tetapi layanan akun gagal terhubung. Coba muat ulang.");
   }
+}
+
+
+
+// Keep the public catalog fresh after supplier-worker updates.
+// Realtime provides immediate updates when enabled; polling is a safe fallback.
+let catalogRefreshInFlight=false;
+let catalogRealtimeChannel=null;
+async function refreshPublicCatalog(){
+  if(!supabaseClient||catalogRefreshInFlight)return;
+  catalogRefreshInFlight=true;
+  try{
+    const {data,error}=await supabaseClient.from("store_products")
+      .select("product,variant,public_price,reseller_price,is_active,in_stock,is_recommended,is_recommendation_copy")
+      .eq("is_active",true).order("sort_order").order("product").order("variant");
+    if(error)throw error;
+    catalog=(data||[]).map(p=>({
+      product:/^NEXORA iOS & Android$/i.test(p.product)?"RezzX iOS & Android":p.product,
+      variant:p.variant,inStock:p.in_stock,publicPrice:p.public_price,resellerPrice:p.reseller_price,
+      isRecommended:!!p.is_recommended,isRecommendationCopy:!!p.is_recommendation_copy
+    }));
+    const countEl=$("productCount");
+    if(countEl)countEl.textContent=catalog.length;
+    populateCategories();
+    renderProducts();
+    renderProductShowcase();
+    renderRecommendedProducts();
+  }catch(error){
+    console.warn("Pembaruan katalog otomatis gagal; data tampilan sebelumnya dipertahankan:",error.message||error);
+  }finally{
+    catalogRefreshInFlight=false;
+  }
+}
+function startPublicCatalogSync(){
+  if(!supabaseClient)return;
+  // Supabase Realtime is best-effort; polling remains active if publication is not enabled.
+  try{
+    catalogRealtimeChannel=supabaseClient.channel("dukun-public-catalog")
+      .on("postgres_changes",{event:"*",schema:"public",table:"store_products"},()=>refreshPublicCatalog())
+      .subscribe(status=>{
+        if(status==="SUBSCRIBED")console.info("Pembaruan katalog Realtime aktif.");
+        else if(status==="CHANNEL_ERROR"||status==="TIMED_OUT")console.warn("Realtime katalog belum tersedia; polling otomatis tetap berjalan.");
+      });
+  }catch(error){
+    console.warn("Realtime katalog tidak dapat dimulai; polling otomatis tetap berjalan:",error);
+  }
+  // Re-check every 20 seconds to cover missed events and projects without Realtime publication.
+  setInterval(refreshPublicCatalog,20000);
 }
 
 
