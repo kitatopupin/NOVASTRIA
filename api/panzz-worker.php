@@ -506,26 +506,81 @@ function syncPanzzCatalogAutomatically(array $cfg): array {
     ), 'Baca produk toko untuk katalog otomatis');
 
     $mappingByVariant = [];
+    $mappingByStoreId = [];
     $mappedStoreIds = [];
+    $liveCatalogPairs = [];
+    foreach ($rows as $row) {
+        $liveCatalogPairs[$row['product_id'] . '::' . $row['variant_id']] = true;
+    }
     foreach ($supplierRows as $sr) {
-        $key = (string)($sr['supplier_product_id'] ?? '') . '::' . (string)($sr['supplier_variant_id'] ?? '');
-        if (($sr['supplier_code'] ?? '') === 'PANZZ') $mappingByVariant[$key] = $sr;
-        $mappedStoreIds[(string)$sr['store_product_id']] = true;
+        $storeId = (string)$sr['store_product_id'];
+        $mappedStoreIds[$storeId] = true;
+        if (($sr['supplier_code'] ?? '') === 'PANZZ') {
+            $key = (string)($sr['supplier_product_id'] ?? '') . '::' . (string)($sr['supplier_variant_id'] ?? '');
+            $mappingByVariant[$key] = $sr;
+            $mappingByStoreId[$storeId] = $sr;
+        }
     }
     $productById = [];
     $productByName = [];
     foreach ($storeRows as $pr) {
         $productById[(string)$pr['id']] = $pr;
-        $productByName[(string)$pr['product'] . "\0" . (string)$pr['variant']] = $pr;
+        $productByName[(string)$pr['product'] . "\\0" . (string)$pr['variant']] = $pr;
     }
 
-    $created = 0; $mapped = 0; $alreadyMapped = 0; $skipped = 0;
+    $created = 0; $mapped = 0; $alreadyMapped = 0; $remapped = 0; $skipped = 0;
     foreach ($rows as $row) {
         $key = $row['product_id'] . '::' . $row['variant_id'];
         if (isset($mappingByVariant[$key])) { $alreadyMapped++; continue; }
 
-        $nameKey = $row['product'] . "\0" . $row['variant'];
+        $nameKey = $row['product'] . "\\0" . $row['variant'];
         $product = $productByName[$nameKey] ?? null;
+        if ($product) {
+            $storeId = (string)$product['id'];
+            $existingMapping = $mappingByStoreId[$storeId] ?? null;
+            if ($existingMapping) {
+                // Rebind only when the old supplier pair disappeared from the live
+                // catalog and exactly one current variant has this product ID + label.
+                // Never guess between duplicate labels or overwrite another supplier.
+                $sameSupplierProduct = ($existingMapping['supplier_code'] ?? '') === 'PANZZ'
+                    && (string)($existingMapping['supplier_product_id'] ?? '') === $row['product_id'];
+                $oldPair = (string)($existingMapping['supplier_product_id'] ?? '') . '::'
+                    . (string)($existingMapping['supplier_variant_id'] ?? '');
+                $sameLabelCandidates = 0;
+                foreach ($rows as $candidate) {
+                    if ($candidate['product_id'] === $row['product_id']
+                        && strtolower(trim($candidate['variant'])) === strtolower(trim($row['variant']))) {
+                        $sameLabelCandidates++;
+                    }
+                }
+                if ($sameSupplierProduct && !isset($liveCatalogPairs[$oldPair]) && $sameLabelCandidates === 1) {
+                    $patchMapping = [
+                        'supplier_variant_id' => $row['variant_id'],
+                        'supplier_stock' => $row['stock'] === null ? null : (string)$row['stock'],
+                        'supplier_status' => strtolower(trim($row['status'])),
+                        'synced_at' => $now,
+                        'updated_at' => $now
+                    ];
+                    $updated = supa($cfg,
+                        'store_product_supplier_data?store_product_id=eq.' . rawurlencode($storeId) . '&supplier_code=eq.PANZZ',
+                        'PATCH', $patchMapping, 'return=minimal'
+                    );
+                    if ($updated['status'] < 200 || $updated['status'] >= 300) {
+                        throw new RuntimeException('Gagal memperbarui pemetaan varian PANZZ lama: ' . ($updated['data']['message'] ?? 'HTTP ' . $updated['status']));
+                    }
+                    unset($mappingByVariant[$oldPair]);
+                    $mappingByVariant[$key] = array_merge($existingMapping, $patchMapping);
+                    $mappingByStoreId[$storeId] = array_merge($existingMapping, $patchMapping);
+                    $remapped++;
+                    continue;
+                }
+                // Existing row is mapped to another current variant, another supplier,
+                // or an ambiguous duplicate label. Leave it untouched.
+                $skipped++;
+                continue;
+            }
+        }
+
         if (!$product) {
             $insert = supa($cfg, 'store_products', 'POST', [[
                 'product' => $row['product'],
@@ -570,10 +625,11 @@ function syncPanzzCatalogAutomatically(array $cfg): array {
         }
         $mappedStoreIds[$storeId] = true;
         $mappingByVariant[$key] = $mappingPayload[0];
+        $mappingByStoreId[$storeId] = $mappingPayload[0];
         $mapped++;
     }
 
-    return ['total' => count($rows), 'created' => $created, 'mapped' => $mapped, 'existing' => $alreadyMapped, 'skipped' => $skipped];
+    return ['total' => count($rows), 'created' => $created, 'mapped' => $mapped, 'remapped' => $remapped, 'existing' => $alreadyMapped, 'skipped' => $skipped];
 }
 
 try {
@@ -602,7 +658,7 @@ try {
             if (@file_put_contents($catalogMarker, (string)time(), LOCK_EX) === false) {
                 logLine('Katalog PANZZ tersinkron, tetapi penanda jadwal gagal disimpan; sinkronisasi dapat terulang pada eksekusi berikutnya.');
             }
-            logLine('Katalog PANZZ otomatis: ' . $catalog['total'] . ' varian; ' . $catalog['created'] . ' produk baru tersembunyi; ' . $catalog['mapped'] . ' pemetaan baru; ' . $catalog['existing'] . ' sudah ada; ' . $catalog['skipped'] . ' dilewati aman. Harga jual lama tidak diubah.');
+            logLine('Katalog PANZZ otomatis: ' . $catalog['total'] . ' varian; ' . $catalog['created'] . ' produk baru tersembunyi; ' . $catalog['mapped'] . ' pemetaan baru; ' . $catalog['remapped'] . ' pemetaan ID diperbarui aman; ' . $catalog['existing'] . ' sudah ada; ' . $catalog['skipped'] . ' dilewati aman karena ambigu/terpetakan. Harga jual lama tidak diubah.');
         } catch (Throwable $catalogError) {
             logLine('Sinkronisasi katalog PANZZ gagal; data yang sudah ada dipertahankan: ' . $catalogError->getMessage());
         }
