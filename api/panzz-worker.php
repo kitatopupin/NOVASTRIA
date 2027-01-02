@@ -364,7 +364,7 @@ function syncPanzzAvailability(array $cfg): array {
             }
 
             $desiredInStock = null;
-            if ($status === 'maintenance') $desiredInStock = false;
+            if (in_array($status, ['maintenance', 'offline', 'inactive', 'out_of_stock', 'unavailable'], true)) $desiredInStock = false;
             elseif ($stock !== null && in_array($status, ['active', 'available', 'online'], true)) {
                 $desiredInStock = ((int)$stock > 0);
                 if ($productName !== '' && $desiredInStock) {
