@@ -339,10 +339,14 @@ function syncPanzzAvailability(array $cfg): array {
                 }
             }
 
-            $maintenance = ($variant['maintenance'] ?? false) === true
+            $productStatus = strtolower(trim((string)($product['status'] ?? '')));
+            $productMaintenance = ($product['maintenance'] ?? false) === true
+                || strtolower(trim((string)($product['maintenance'] ?? ''))) === 'true'
+                || $productStatus === 'maintenance';
+            $variantMaintenance = ($variant['maintenance'] ?? false) === true
                 || strtolower(trim((string)($variant['maintenance'] ?? ''))) === 'true';
             $status = strtolower(trim((string)($variant['status'] ?? $product['status'] ?? 'available')));
-            if ($maintenance) $status = 'maintenance';
+            if ($productMaintenance || $variantMaintenance) $status = 'maintenance';
 
             $rawStock = $variant['stock'] ?? $product['stock'] ?? null;
             $stock = ($rawStock === null || $rawStock === '') ? null : trim((string)$rawStock);
