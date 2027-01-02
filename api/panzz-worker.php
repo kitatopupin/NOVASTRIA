@@ -302,6 +302,7 @@ function syncPanzzAvailability(array $cfg): array {
     }
 
     $seen = [];
+    $productStates = [];
     foreach ($items as $product) {
         if (!is_array($product)) continue;
         $productId = trim((string)($product['id'] ?? $product['product_id'] ?? $product['productId'] ?? ''));
@@ -324,9 +325,22 @@ function syncPanzzAvailability(array $cfg): array {
             if (!$mapping) continue;
             $seen[$key] = true;
 
+            $productName = trim((string)($product['name'] ?? $product['product'] ?? $product['title'] ?? ''));
+            if ($productName !== '') {
+                if (!isset($productStates[$productName])) {
+                    $productStatus = strtolower(trim((string)($product['status'] ?? 'available')));
+                    $productMaintenance = ($product['maintenance'] ?? false) === true
+                        || strtolower(trim((string)($product['maintenance'] ?? ''))) === 'true'
+                        || $productStatus === 'maintenance';
+                    $productStates[$productName] = [
+                        'maintenance' => $productMaintenance,
+                        'has_available_variant' => false
+                    ];
+                }
+            }
+
             $maintenance = ($variant['maintenance'] ?? false) === true
-                || ($product['maintenance'] ?? false) === true
-                || strtolower(trim((string)($variant['maintenance'] ?? $product['maintenance'] ?? ''))) === 'true';
+                || strtolower(trim((string)($variant['maintenance'] ?? ''))) === 'true';
             $status = strtolower(trim((string)($variant['status'] ?? $product['status'] ?? 'available')));
             if ($maintenance) $status = 'maintenance';
 
@@ -350,8 +364,13 @@ function syncPanzzAvailability(array $cfg): array {
             }
 
             $desiredInStock = null;
-            if ($status === 'maintenance') $desiredInStock = false;
-            elseif ($stock !== null && in_array($status, ['active', 'available', 'online'], true)) $desiredInStock = ((int)$stock > 0);
+            if (in_array($status, ['maintenance', 'offline', 'inactive', 'out_of_stock', 'unavailable'], true)) $desiredInStock = false;
+            elseif ($stock !== null && in_array($status, ['active', 'available', 'online'], true)) {
+                $desiredInStock = ((int)$stock > 0);
+                if ($productName !== '' && $desiredInStock) {
+                    $productStates[$productName]['has_available_variant'] = true;
+                }
+            }
             $storeId = (string)$mapping['store_product_id'];
             if ($desiredInStock !== null && isset($storeById[$storeId])
                 && (bool)$storeById[$storeId]['in_stock'] !== $desiredInStock) {
@@ -366,7 +385,24 @@ function syncPanzzAvailability(array $cfg): array {
             }
         }
     }
-    return ['mapped' => count($seen), 'catalog_variants' => count($seen)];
+
+    // Product-level operational status drives the storefront maintenance badge.
+    // Keep it aligned with PANZZ without touching prices or admin activation.
+    foreach ($productStates as $productName => $state) {
+        $operationalStatus = $state['maintenance'] ? 'maintenance' :
+            ($state['has_available_variant'] ? 'online' : 'offline');
+        $update = supa($cfg,
+            'store_product_details?product=eq.' . rawurlencode($productName),
+            'PATCH',
+            ['operational_status' => $operationalStatus, 'updated_at' => date('c')],
+            'return=minimal'
+        );
+        if ($update['status'] < 200 || $update['status'] >= 300) {
+            throw new RuntimeException('Gagal memperbarui status operasional produk toko.');
+        }
+    }
+
+    return ['mapped' => count($seen), 'catalog_variants' => count($seen), 'product_statuses' => count($productStates)];
 }
 
 
