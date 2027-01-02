@@ -389,8 +389,10 @@ function syncPanzzAvailability(array $cfg): array {
     // Product-level operational status drives the storefront maintenance badge.
     // Keep it aligned with PANZZ without touching prices or admin activation.
     foreach ($productStates as $productName => $state) {
-        $operationalStatus = $state['maintenance'] ? 'maintenance' :
-            ($state['has_available_variant'] ? 'online' : 'offline');
+        // store_product_details only allows online, offline, or unknown.
+        // The storefront interprets offline as "Sedang Maintenance".
+        $operationalStatus = (!$state['maintenance'] && $state['has_available_variant'])
+            ? 'online' : 'offline';
         $update = supa($cfg,
             'store_product_details?product=eq.' . rawurlencode($productName),
             'PATCH',
