@@ -525,7 +525,7 @@ function syncPanzzCatalogAutomatically(array $cfg): array {
     $productByName = [];
     foreach ($storeRows as $pr) {
         $productById[(string)$pr['id']] = $pr;
-        $productByName[(string)$pr['product'] . "\\0" . (string)$pr['variant']] = $pr;
+        $productByName[(string)$pr['product'] . "\0" . (string)$pr['variant']] = $pr;
     }
 
     $created = 0; $mapped = 0; $alreadyMapped = 0; $remapped = 0; $skipped = 0;
@@ -533,7 +533,7 @@ function syncPanzzCatalogAutomatically(array $cfg): array {
         $key = $row['product_id'] . '::' . $row['variant_id'];
         if (isset($mappingByVariant[$key])) { $alreadyMapped++; continue; }
 
-        $nameKey = $row['product'] . "\\0" . $row['variant'];
+        $nameKey = $row['product'] . "\0" . $row['variant'];
         $product = $productByName[$nameKey] ?? null;
         if ($product) {
             $storeId = (string)$product['id'];
